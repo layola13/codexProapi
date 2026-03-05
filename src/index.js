@@ -7,6 +7,7 @@ import { handleChatCompletions } from './proxy.js';
 import {
   listAccountsForApi,
   addAccount,
+  addAccountsBatch,
   deleteAccount,
   loadAccountsForProxy,
   getAccountsPath,
@@ -85,7 +86,7 @@ function refreshAuthProvider() {
   return 0;
 }
 
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept');
@@ -343,6 +344,25 @@ app.post('/api/accounts', (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e.message });
+  }
+});
+
+app.post('/api/accounts/batch', (req, res) => {
+  try {
+    const items = req.body && Array.isArray(req.body.items) ? req.body.items : [];
+    const result = addAccountsBatch(items);
+    if (result.added > 0) refreshAuthProvider();
+    if (result.added === 0 && result.failed > 0) {
+      res.status(400).json({
+        ok: false,
+        error: '批量导入失败：没有可导入的有效账号',
+        ...result,
+      });
+      return;
+    }
+    res.json({ ...result, ok: true });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
   }
 });
 

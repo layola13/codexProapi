@@ -10,6 +10,45 @@ function getAccountsPath() {
   return process.env.CODEX_ACCOUNTS_FILE || DEFAULT_ACCOUNTS_FILE;
 }
 
+function ensureAccountsDir(path) {
+  const dir = dirname(path);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+}
+
+function loadAccountsList(path) {
+  if (!existsSync(path)) return [];
+  const raw = readFileSync(path, 'utf8');
+  const data = JSON.parse(raw);
+  return Array.isArray(data) ? data : (data.accounts || []);
+}
+
+function saveAccountsList(path, list) {
+  writeFileSync(path, JSON.stringify({ accounts: list }, null, 2), 'utf8');
+}
+
+function buildAccountEntry(body = {}) {
+  if (body.authJson) {
+    const data = JSON.parse(body.authJson);
+    const auth = parseAuthFromJson(data);
+    if (auth.type !== 'codex') throw new Error('仅支持 Codex 账号（access_token + account_id）');
+    return {
+      name: body.name || null,
+      access_token: auth.accessToken,
+      account_id: auth.accountId,
+      source: body.source || 'manual',
+    };
+  }
+  if (body.access_token && body.account_id) {
+    return {
+      name: body.name || null,
+      access_token: body.access_token,
+      account_id: body.account_id,
+      source: body.source || 'manual',
+    };
+  }
+  throw new Error('请提供 authJson（粘贴 auth.json 内容）或 access_token + account_id');
+}
+
 /**
  * 读取账号列表（不包含 token 明文，用于 API 展示）
  */
@@ -62,38 +101,47 @@ export function loadAccountsForProxy() {
  */
 export function addAccount(body) {
   const path = getAccountsPath();
-  let entry;
-  if (body.authJson) {
-    const data = JSON.parse(body.authJson);
-    const auth = parseAuthFromJson(data);
-    if (auth.type !== 'codex') throw new Error('仅支持 Codex 账号（access_token + account_id）');
-    entry = {
-      name: body.name || null,
-      access_token: auth.accessToken,
-      account_id: auth.accountId,
-      source: body.source || 'manual',
-    };
-  } else if (body.access_token && body.account_id) {
-    entry = {
-      name: body.name || null,
-      access_token: body.access_token,
-      account_id: body.account_id,
-      source: body.source || 'manual',
-    };
-  } else {
-    throw new Error('请提供 authJson（粘贴 auth.json 内容）或 access_token + account_id');
-  }
-  const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  let list = [];
-  if (existsSync(path)) {
-    const raw = readFileSync(path, 'utf8');
-    const data = JSON.parse(raw);
-    list = Array.isArray(data) ? data : (data.accounts || []);
-  }
+  const entry = buildAccountEntry(body);
+  ensureAccountsDir(path);
+  const list = loadAccountsList(path);
   list.push(entry);
-  writeFileSync(path, JSON.stringify({ accounts: list }, null, 2), 'utf8');
+  saveAccountsList(path, list);
   return { ok: true };
+}
+
+/**
+ * 批量添加账号
+ * body: { items: [{ name?, authJson } | { name?, access_token, account_id }] }
+ */
+export function addAccountsBatch(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('请提供 items 数组（至少 1 条）');
+  }
+  const path = getAccountsPath();
+  ensureAccountsDir(path);
+  const list = loadAccountsList(path);
+  let added = 0;
+  const errors = [];
+  for (let i = 0; i < items.length; i++) {
+    try {
+      const entry = buildAccountEntry(items[i] || {});
+      list.push(entry);
+      added += 1;
+    } catch (e) {
+      errors.push({
+        index: i,
+        name: (items[i] && items[i].name) || null,
+        error: e.message,
+      });
+    }
+  }
+  if (added > 0) saveAccountsList(path, list);
+  return {
+    ok: errors.length === 0,
+    added,
+    failed: errors.length,
+    errors,
+  };
 }
 
 /**
