@@ -67,4 +67,42 @@ export function createRoundRobinProvider(auths) {
   return () => auths[index++ % auths.length];
 }
 
+/**
+ * 创建粘性账号 provider：
+ * - 默认持续使用当前账号
+ * - onFailure 时切换到下一个
+ * - onSuccess 时锁定到成功账号
+ */
+export function createStickyFailoverProvider(auths) {
+  if (!Array.isArray(auths) || auths.length === 0) {
+    throw new Error('createStickyFailoverProvider 需要非空账号数组');
+  }
+  let index = 0;
+  const getAccountId = (a) => (a && a.accountId ? String(a.accountId) : '');
+  const provider = () => auths[index % auths.length];
+  provider.count = () => auths.length;
+  provider.onSuccess = (auth) => {
+    const id = getAccountId(auth);
+    if (!id) return;
+    const i = auths.findIndex((a) => getAccountId(a) === id);
+    if (i >= 0) index = i;
+  };
+  provider.onFailure = (auth) => {
+    if (auths.length <= 1) return;
+    const id = getAccountId(auth);
+    if (!id) {
+      index = (index + 1) % auths.length;
+      return;
+    }
+    const current = auths[index % auths.length];
+    if (getAccountId(current) === id) {
+      index = (index + 1) % auths.length;
+      return;
+    }
+    const i = auths.findIndex((a) => getAccountId(a) === id);
+    index = i >= 0 ? (i + 1) % auths.length : (index + 1) % auths.length;
+  };
+  return provider;
+}
+
 export { resolveAuthPath, DEFAULT_AUTH_PATH };

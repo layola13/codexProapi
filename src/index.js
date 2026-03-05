@@ -2,7 +2,7 @@ import express from 'express';
 import { join, dirname, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
-import { loadAuth, createRoundRobinProvider } from './auth.js';
+import { loadAuth, createStickyFailoverProvider } from './auth.js';
 import { handleChatCompletions } from './proxy.js';
 import {
   listAccountsForApi,
@@ -67,19 +67,13 @@ async function emailInboxHasMail(serviceUrl, email) {
   }
 }
 
-// 当前使用的认证来源：function（轮询）或 string（单路径）
+// 当前使用的认证来源：function（粘性 + 故障切换）或 string（单路径）
 let authProviderRef = { current: null };
-
-function getAuthProvider() {
-  const p = authProviderRef.current;
-  if (typeof p === 'function') return p();
-  return loadAuth(p);
-}
 
 function refreshAuthProvider() {
   const auths = loadAccountsForProxy();
   if (auths.length > 0) {
-    authProviderRef.current = createRoundRobinProvider(auths);
+    authProviderRef.current = createStickyFailoverProvider(auths);
     return auths.length;
   }
   authProviderRef.current = AUTH_PATH;
@@ -211,7 +205,7 @@ app.get('/v1/models', (req, res) => {
 app.post('/v1/chat/completions', async (req, res) => {
   const { accounts } = listAccountsForApi();
   const accountCount = accounts.length || 1;
-  const usedAuth = await handleChatCompletions(req.body, res, getAuthProvider, accountCount);
+  const usedAuth = await handleChatCompletions(req.body, res, authProviderRef.current, accountCount);
   if (res._logMeta && usedAuth) {
     const mask = usedAuth.accountId ? usedAuth.accountId.slice(0, 8) + '…' : '—';
     const found = accounts.find((a) => a.accountIdMask === mask);
@@ -222,7 +216,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 app.post('/chat/completions', async (req, res) => {
   const { accounts } = listAccountsForApi();
   const accountCount = accounts.length || 1;
-  const usedAuth = await handleChatCompletions(req.body, res, getAuthProvider, accountCount);
+  const usedAuth = await handleChatCompletions(req.body, res, authProviderRef.current, accountCount);
   if (res._logMeta && usedAuth) {
     const mask = usedAuth.accountId ? usedAuth.accountId.slice(0, 8) + '…' : '—';
     const found = accounts.find((a) => a.accountIdMask === mask);
@@ -234,7 +228,7 @@ app.post('/chat/completions', async (req, res) => {
 app.post('/responses', async (req, res) => {
   const { accounts } = listAccountsForApi();
   const accountCount = accounts.length || 1;
-  const usedAuth = await handleChatCompletions(req.body, res, getAuthProvider, accountCount);
+  const usedAuth = await handleChatCompletions(req.body, res, authProviderRef.current, accountCount);
   if (res._logMeta && usedAuth) {
     const mask = usedAuth.accountId ? usedAuth.accountId.slice(0, 8) + '…' : '—';
     const found = accounts.find((a) => a.accountIdMask === mask);
@@ -399,7 +393,7 @@ app.patch('/api/settings', (req, res) => {
 function startServer() {
   const n = refreshAuthProvider();
   if (n > 0) {
-    console.log('[OK] 已加载 ' + n + ' 个账号（轮询）');
+    console.log('[OK] 已加载 ' + n + ' 个账号（粘性优先，失败切换）');
   } else {
     try {
       loadAuth(AUTH_PATH);
@@ -419,23 +413,6 @@ function startServer() {
     console.log('   建议模型: gpt-5.3-codex\n');
   });
 
-  setInterval(() => {
-    if (loadAccountsForProxy().length > 1) {
-      requestLogs.unshift({
-        type: 'system',
-        level: 'INFO',
-        time: new Date().toISOString(),
-        method: '',
-        pathKey: 'logs.system',
-        path: '',
-        status: '',
-        ms: '',
-        messageKey: 'logs.poll_status',
-        account: '',
-      });
-      if (requestLogs.length > MAX_LOGS) requestLogs.pop();
-    }
-  }, 5000);
   return server;
 }
 
