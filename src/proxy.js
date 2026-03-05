@@ -5,6 +5,7 @@ import { recordUsage, clearUsage } from './usageTracker.js';
 
 const BACKEND_URL = 'https://chatgpt.com/backend-api/codex/responses';
 const BACKEND_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.CODEX_BACKEND_TIMEOUT_MS || 5000));
+const ALLOWED_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 
 const BROWSER_HEADERS = {
   'Accept': 'text/event-stream',
@@ -149,6 +150,23 @@ function normalizeToolChoiceForBackend(rawToolChoice, tools) {
   return 'auto';
 }
 
+function normalizeReasoningEffort(rawReasoning) {
+  let effort = '';
+  if (typeof rawReasoning === 'string') {
+    effort = rawReasoning;
+  } else if (rawReasoning && typeof rawReasoning === 'object') {
+    effort = rawReasoning.effort ?? rawReasoning.level ?? '';
+  }
+  const normalized = String(effort).trim().toLowerCase();
+  const fixed = normalized === 'hight' ? 'high' : normalized;
+  return ALLOWED_REASONING_EFFORTS.has(fixed) ? fixed : '';
+}
+
+function resolveReasoning(openaiReq) {
+  const effort = normalizeReasoningEffort(openaiReq?.reasoning);
+  return effort ? { effort } : null;
+}
+
 function splitInstructionsAndMessages(messages) {
   const instructionTexts = [];
   const passthrough = [];
@@ -261,18 +279,20 @@ function buildResponsesRequest(openaiReq) {
   const rawToolChoice = openaiReq.tool_choice;
   const tool_choice = normalizeToolChoiceForBackend(rawToolChoice, tools);
   const instructions = [explicitInstructions, instructionText].filter(Boolean).join('\n\n') || DEFAULT_INSTRUCTIONS;
-  return {
+  const body = {
     model: openaiReq.model || 'gpt-5.3-codex',
     instructions,
     input: messagesToInput(messages),
     tools,
     tool_choice,
     parallel_tool_calls: false,
-    reasoning: null,
     store: false,
     stream: true,
     include: [],
   };
+  const reasoning = resolveReasoning(openaiReq);
+  if (reasoning) body.reasoning = reasoning;
+  return body;
 }
 
 function normalizeArgumentsString(value, fallback = '') {

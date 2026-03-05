@@ -68,6 +68,37 @@ codex-proapi
 2. 在 Cline、Cursor 等客户端中按上表设置 **Base URL**（必须带 `/v1`）和**模型**，API Key 随意。
 3. 照常发起对话即可，代理会使用您配置的账号进行轮询。
 
+### 推理强度参数（`reasoning`）
+
+`gpt-5.3-codex` 支持在请求体中传入推理强度：
+
+- `low`
+- `medium`
+- `high`
+- `xhigh`
+
+支持两种写法：
+
+```json
+{
+  "reasoning": { "effort": "high" }
+}
+```
+
+或：
+
+```json
+{
+  "reasoning": "high"
+}
+```
+
+本代理的行为：
+
+- 默认不传 `reasoning`（由后端按默认策略处理）
+- 非法值会被忽略（不传 `reasoning`）
+- 兼容拼写：`hight` 会自动按 `high` 处理
+
 ---
 
 ## 登录时提示「地区限制」或 access_denied

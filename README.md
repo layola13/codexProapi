@@ -64,6 +64,53 @@ Or run `npm start` from the project directory after `npm install`. Then open **h
 2. In your client, set the **Base URL** (must include `/v1`) and **model** as above; API Key can be anything.
 3. Send requests as usual; the proxy will use your configured accounts.
 
+### Reasoning effort (`reasoning`)
+
+`gpt-5.3-codex` supports reasoning effort levels in request body:
+
+- `low`
+- `medium`
+- `high`
+- `xhigh`
+
+You can pass either shape:
+
+```json
+{
+  "reasoning": { "effort": "high" }
+}
+```
+
+or:
+
+```json
+{
+  "reasoning": "high"
+}
+```
+
+Behavior in this proxy:
+
+- Default (when omitted): do not send `reasoning` (backend default behavior)
+- Invalid value: ignored (do not send `reasoning`)
+- Typo compatibility: `hight` is normalized to `high`
+
+Example:
+
+```bash
+curl -sS -H "Content-Type: application/json" \
+  -H "Authorization: Bearer 123" \
+  -X POST "http://localhost:1455/v1/chat/completions" \
+  -d '{
+    "model": "gpt-5.3-codex",
+    "stream": true,
+    "reasoning": { "effort": "high" },
+    "messages": [
+      { "role": "user", "content": "Give me one algorithm problem and a short solution idea." }
+    ]
+  }'
+```
+
 ---
 
 ## "Region not supported" or access_denied when logging in
