@@ -6,6 +6,16 @@ import { recordUsage, clearUsage } from './usageTracker.js';
 const BACKEND_URL = 'https://chatgpt.com/backend-api/codex/responses';
 const BACKEND_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.CODEX_BACKEND_TIMEOUT_MS || 5000));
 const ALLOWED_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+const DEBUG_FUNCTION_EVENTS = String(process.env.CODEX_DEBUG_FUNCTION_EVENTS || '').trim() === '1';
+
+function debugFunctionEvent(tag, payload) {
+  if (!DEBUG_FUNCTION_EVENTS) return;
+  try {
+    console.log(`[codex-proapi][fn-debug] ${tag} ${JSON.stringify(payload)}`);
+  } catch (_) {
+    console.log(`[codex-proapi][fn-debug] ${tag}`);
+  }
+}
 
 const BROWSER_HEADERS = {
   'Accept': 'text/event-stream',
@@ -334,8 +344,9 @@ function ensureToolState(map, order, key, seed = {}) {
       key: k,
       index: order.length,
       id: makeToolCallId(seed.callId || seed.id, k),
-      name: seed.name ? String(seed.name) : 'tool',
+      name: seed.name ? String(seed.name) : '',
       arguments: normalizeArgumentsString(seed.arguments, ''),
+      emittedArgsLength: 0,
       announced: false,
     };
     map.set(k, state);
@@ -345,16 +356,26 @@ function ensureToolState(map, order, key, seed = {}) {
   if (seed.callId || seed.id) state.id = makeToolCallId(seed.callId || seed.id, state.key);
   if (seed.name) state.name = String(seed.name);
   if (seed.arguments != null) state.arguments = normalizeArgumentsString(seed.arguments, state.arguments || '');
+  if (!state.name || String(state.name).trim() === '') {
+    debugFunctionEvent('ensureToolState.missing_name', {
+      key: state.key,
+      index: state.index,
+      id: state.id,
+      seedName: seed.name ?? null,
+      hasArgs: typeof state.arguments === 'string' && state.arguments.length > 0,
+    });
+  }
   return state;
 }
 
 function toOpenAIToolCall(state) {
+  if (!state || typeof state.name !== 'string' || state.name.trim() === '') return null;
   const args = typeof state.arguments === 'string' && state.arguments !== '' ? state.arguments : '{}';
   return {
     id: state.id,
     type: 'function',
     function: {
-      name: state.name || 'tool',
+      name: state.name,
       arguments: args,
     },
   };
@@ -388,7 +409,7 @@ async function parseStreamToResult(stream) {
   const handleOutputItem = (item) => {
     if (!item || typeof item !== 'object') return;
     if (item.type === 'function_call') {
-      const key = makeToolKey(item.call_id || item.id, item.output_index ?? toolOrder.length);
+      const key = makeToolKey(item.id || item.call_id, item.output_index ?? toolOrder.length);
       const state = ensureToolState(toolMap, toolOrder, key, {
         callId: item.call_id,
         id: item.id,
@@ -431,6 +452,14 @@ async function parseStreamToResult(stream) {
           continue;
         }
         if (type === 'response.function_call_arguments.delta') {
+          debugFunctionEvent('parse.delta', {
+            item_id: event.item_id ?? null,
+            call_id: event.call_id ?? null,
+            id: event.id ?? null,
+            output_index: event.output_index ?? null,
+            name: event.name ?? null,
+            delta_len: String(event.delta || '').length,
+          });
           const key = makeToolKey(
             event.item_id || event.call_id || event.id,
             event.output_index ?? toolOrder.length,
@@ -448,6 +477,14 @@ async function parseStreamToResult(stream) {
           continue;
         }
         if (type === 'response.function_call_arguments.done') {
+          debugFunctionEvent('parse.done', {
+            item_id: event.item_id ?? null,
+            call_id: event.call_id ?? null,
+            id: event.id ?? null,
+            output_index: event.output_index ?? null,
+            name: event.name ?? null,
+            args_len: String(event.arguments || '').length,
+          });
           const key = makeToolKey(
             event.item_id || event.call_id || event.id,
             event.output_index ?? toolOrder.length,
@@ -471,7 +508,9 @@ async function parseStreamToResult(stream) {
     }
   }
 
-  const toolCalls = toolOrder.map((k) => toOpenAIToolCall(toolMap.get(k)));
+  const toolCalls = toolOrder
+    .map((k) => toOpenAIToolCall(toolMap.get(k)))
+    .filter(Boolean);
   return { text: fullText, toolCalls, completionChars };
 }
 
@@ -485,7 +524,7 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
   let hasSentRole = false;
   let completionChars = 0;
   let sawTextDelta = false;
-  let hasToolCalls = false;
+  let emittedToolCallStart = false;
   const toolMap = new Map();
   const toolOrder = [];
   const seenMessageItemIds = new Set();
@@ -494,6 +533,17 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
     res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
   const sendDelta = (delta, finishReason = null) => {
+    if (Array.isArray(delta?.tool_calls)) {
+      debugFunctionEvent('stream.emit.tool_delta', {
+        finish_reason: finishReason,
+        tool_calls: delta.tool_calls.map((tc) => ({
+          index: tc?.index ?? null,
+          id: tc?.id ?? null,
+          name: tc?.function?.name ?? null,
+          args_len: String(tc?.function?.arguments || '').length,
+        })),
+      });
+    }
     const choice = { index: 0, delta, finish_reason: finishReason };
     sendChunk({
       id,
@@ -510,23 +560,26 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
     }
   };
   const sendToolCallStart = (state) => {
+    if (!state || !state.name || String(state.name).trim() === '') return;
+    emittedToolCallStart = true;
     sendDelta({
       tool_calls: [
         {
           index: state.index,
           id: state.id,
           type: 'function',
-          function: { name: state.name || 'tool', arguments: '' },
+          function: { name: state.name, arguments: '' },
         },
       ],
     });
   };
   const sendToolCallName = (state) => {
+    if (!state || !state.name || String(state.name).trim() === '') return;
     sendDelta({
       tool_calls: [
         {
           index: state.index,
-          function: { name: state.name || 'tool' },
+          function: { name: state.name },
         },
       ],
     });
@@ -546,45 +599,54 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
     return state;
   };
   const emitToolArgsToLatest = (state, incomingArgs) => {
-    const nextArgs = normalizeArgumentsString(incomingArgs, state.arguments || '');
-    if (!nextArgs || nextArgs === state.arguments) return;
-    const delta = state.arguments && nextArgs.startsWith(state.arguments)
-      ? nextArgs.slice(state.arguments.length)
-      : nextArgs;
+    const prevArgs = normalizeArgumentsString(state.arguments, '');
+    const nextArgs = normalizeArgumentsString(incomingArgs, prevArgs);
+    if (nextArgs !== prevArgs) {
+      state.arguments = nextArgs;
+      const currentEmitted = Math.max(0, Number(state.emittedArgsLength) || 0);
+      if (currentEmitted > nextArgs.length) state.emittedArgsLength = 0;
+    }
+
+    // Some backend delta events arrive before the function name.
+    // Do not emit a synthetic "tool" name; wait until name is known.
+    if (!state.name || String(state.name).trim() === '') return;
+
     if (!state.announced) {
       sendToolCallStart(state);
       state.announced = true;
-      if (nextArgs) {
-        sendToolCallArgsDelta(state, nextArgs);
-        completionChars += nextArgs.length;
-      }
-      state.arguments = nextArgs;
-      return;
     }
+    const currentArgs = normalizeArgumentsString(state.arguments, '');
+    const emittedLen = Math.max(0, Number(state.emittedArgsLength) || 0);
+    if (currentArgs.length <= emittedLen) return;
+    const delta = currentArgs.slice(emittedLen);
     if (delta) {
       sendToolCallArgsDelta(state, delta);
       completionChars += delta.length;
-      state.arguments = nextArgs;
+      state.emittedArgsLength = currentArgs.length;
     }
   };
   const handleOutputItemForStream = (item) => {
     if (!item || typeof item !== 'object') return;
     if (item.type === 'function_call') {
-      hasToolCalls = true;
-      const key = makeToolKey(item.call_id || item.id, item.output_index ?? toolOrder.length);
+      debugFunctionEvent('stream.output_item.function_call', {
+        item_id: item.id ?? null,
+        call_id: item.call_id ?? null,
+        output_index: item.output_index ?? null,
+        name: item.name ?? item.function?.name ?? null,
+        args_len: String(item.arguments ?? item.function?.arguments ?? '').length,
+      });
+      const key = makeToolKey(item.id || item.call_id, item.output_index ?? toolOrder.length);
       const state = ensureStreamToolState(key, {
         callId: item.call_id,
         id: item.id,
         name: item.name || item.function?.name,
       });
       sendRoleIfNeeded();
-      if (!state.announced) {
+      if (!state.announced && state.name) {
         sendToolCallStart(state);
         state.announced = true;
       }
-      if (item.arguments != null || item.function?.arguments != null) {
-        emitToolArgsToLatest(state, item.arguments ?? item.function?.arguments);
-      }
+      emitToolArgsToLatest(state, item.arguments ?? item.function?.arguments ?? state.arguments);
       return;
     }
     if (item.type === 'message' && !sawTextDelta) {
@@ -613,7 +675,7 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
           if (data === '[DONE]') {
             onFinish(completionChars);
             if (!hasSentRole) sendRoleIfNeeded();
-            sendDelta({}, hasToolCalls ? 'tool_calls' : 'stop');
+            sendDelta({}, emittedToolCallStart ? 'tool_calls' : 'stop');
             res.write('data: [DONE]\n\n');
             return;
           }
@@ -628,7 +690,14 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
               continue;
             }
             if (type === 'response.function_call_arguments.delta') {
-              hasToolCalls = true;
+              debugFunctionEvent('stream.delta', {
+                item_id: event.item_id ?? null,
+                call_id: event.call_id ?? null,
+                id: event.id ?? null,
+                output_index: event.output_index ?? null,
+                name: event.name ?? null,
+                delta_len: String(event.delta || '').length,
+              });
               const key = makeToolKey(
                 event.item_id || event.call_id || event.id,
                 event.output_index ?? toolOrder.length,
@@ -638,24 +707,37 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
                 id: event.id,
                 name: event.name,
               });
+              const previousName = state.name;
+              if (event.name) {
+                state.name = String(event.name);
+              }
               sendRoleIfNeeded();
-              if (!state.announced) {
+              if (!state.announced && state.name) {
                 sendToolCallStart(state);
                 state.announced = true;
-              } else if (event.name && String(event.name) !== state.name) {
-                state.name = String(event.name);
+              } else if (event.name && String(event.name) !== previousName) {
                 sendToolCallName(state);
               }
               const deltaArgs = String(event.delta || '');
               if (deltaArgs) {
-                state.arguments += deltaArgs;
-                completionChars += deltaArgs.length;
-                sendToolCallArgsDelta(state, deltaArgs);
+                const nextArgs = `${normalizeArgumentsString(state.arguments, '')}${deltaArgs}`;
+                emitToolArgsToLatest(state, nextArgs);
+              } else {
+                // Even if this event carries no args, it may carry the first name.
+                // Flush buffered args when a name finally appears.
+                emitToolArgsToLatest(state, state.arguments);
               }
               continue;
             }
             if (type === 'response.function_call_arguments.done') {
-              hasToolCalls = true;
+              debugFunctionEvent('stream.done', {
+                item_id: event.item_id ?? null,
+                call_id: event.call_id ?? null,
+                id: event.id ?? null,
+                output_index: event.output_index ?? null,
+                name: event.name ?? null,
+                args_len: String(event.arguments || '').length,
+              });
               const key = makeToolKey(
                 event.item_id || event.call_id || event.id,
                 event.output_index ?? toolOrder.length,
@@ -665,12 +747,15 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
                 id: event.id,
                 name: event.name,
               });
+              const previousName = state.name;
+              if (event.name) {
+                state.name = String(event.name);
+              }
               sendRoleIfNeeded();
-              if (!state.announced) {
+              if (!state.announced && state.name) {
                 sendToolCallStart(state);
                 state.announced = true;
-              } else if (event.name && String(event.name) !== state.name) {
-                state.name = String(event.name);
+              } else if (event.name && String(event.name) !== previousName) {
                 sendToolCallName(state);
               }
               emitToolArgsToLatest(state, event.arguments);
@@ -688,12 +773,12 @@ function pipeStreamToOpenAI(backendStream, res, model, id, opts = {}) {
       }
       onFinish(completionChars);
       if (!hasSentRole) sendRoleIfNeeded();
-      sendDelta({}, hasToolCalls ? 'tool_calls' : 'stop');
+      sendDelta({}, emittedToolCallStart ? 'tool_calls' : 'stop');
       res.write('data: [DONE]\n\n');
     } catch (e) {
       onFinish(completionChars);
       sendRoleIfNeeded();
-      sendDelta({ content: `\n[Error: ${e.message}]` }, hasToolCalls ? 'tool_calls' : 'stop');
+      sendDelta({ content: `\n[Error: ${e.message}]` }, emittedToolCallStart ? 'tool_calls' : 'stop');
       res.write('data: [DONE]\n\n');
     } finally {
       res.end();

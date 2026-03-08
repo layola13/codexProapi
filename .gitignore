@@ -29,3 +29,5 @@ Thumbs.db
 # 其它项目/实验目录（按需保留）
 email_workers.js/
 browser-extension/
+.project/
+.github/
